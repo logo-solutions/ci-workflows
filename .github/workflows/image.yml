@@ -121,12 +121,21 @@ jobs:
             case "${depot##*/}" in *:*) depot="${depot%:*}";; esac
             cible="${depot}@${empreinte}"
 
-            vuln=OK
+            # Code 5 = constat ; tout autre code non nul = le scan a échoué.
+            rc=0
             trivy image --severity "$SEVERITE" --ignore-unfixed --format table \
-              --exit-code 1 "$cible" || vuln=KO
-            cis=OK
+              --exit-code 5 "$cible" || rc=$?
+            case "$rc" in
+              0) vuln=OK ;; 5) vuln=KO ;;
+              *) echo "::error::Trivy (vulnérabilités) a échoué sur $ref (code $rc)"; exit "$rc" ;;
+            esac
+            rc=0
             trivy image --compliance docker-cis-1.6.0 --format table \
-              --exit-code 1 "$cible" || cis=KO
+              --exit-code 5 "$cible" || rc=$?
+            case "$rc" in
+              0) cis=OK ;; 5) cis=KO ;;
+              *) echo "::error::Trivy (CIS) a échoué sur $ref (code $rc)"; exit "$rc" ;;
+            esac
 
             nom="$(echo "${depot#*/}" | tr '/:' '__')"
             syft "$cible" -o spdx-json="sbom/${nom}.spdx.json" -q

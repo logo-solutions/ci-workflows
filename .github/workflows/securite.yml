@@ -49,6 +49,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Installer gitleaks (somme de contrôle vérifiée)
         run: |
@@ -69,18 +70,28 @@ jobs:
           TETE_PR: ${{ github.event.pull_request.head.sha }}
           AVANT: ${{ github.event.before }}
           APRES: ${{ github.sha }}
+          REF: ${{ github.ref }}
+          DEFAUT: ${{ github.event.repository.default_branch }}
           HISTORIQUE: ${{ inputs.historique }}
         run: |
           set -euo pipefail
           zero=0000000000000000000000000000000000000000
           if [ "$HISTORIQUE" = "true" ]; then
             plage=""
-          elif [ "$EVENEMENT" = "pull_request" ] || [ "$EVENEMENT" = "pull_request_target" ]; then
+          elif [ "$EVENEMENT" = "pull_request" ]; then
+            # pull_request_target n'est pas pris en charge : le checkout y est
+            # celui de la base, la tête d'une PR de fork n'est pas dans le clone.
             plage="$BASE_PR..$TETE_PR"
           elif [ -n "$AVANT" ] && [ "$AVANT" != "$zero" ] && git cat-file -e "$AVANT" 2>/dev/null; then
             plage="$AVANT..$APRES"
+          elif [ -n "$DEFAUT" ] && [ "$REF" != "refs/heads/$DEFAUT" ] \
+               && git rev-parse -q --verify "origin/$DEFAUT" >/dev/null; then
+            # Nouvelle branche ou force-push : tous les commits absents de la
+            # branche par défaut, pas seulement le dernier.
+            plage="origin/$DEFAUT..$APRES"
           else
-            plage="-1"
+            # Premier push de la branche par défaut, ou base introuvable.
+            plage=""
           fi
           echo "Plage lue : ${plage:-historique complet}"
           gitleaks git --redact --no-banner --verbose \
@@ -99,6 +110,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Installer Trivy (somme de contrôle vérifiée)
         run: |
