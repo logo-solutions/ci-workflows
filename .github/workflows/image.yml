@@ -1,0 +1,155 @@
+# Workflow réutilisable pour des images déjà poussées (GHCR) :
+#   1. scan des vulnérabilités (Trivy) ;
+#   2. contrôle CIS Docker Benchmark 1.6.0 (Trivy --compliance docker-cis-1.6.0) ;
+#   3. SBOM SPDX (Syft), gardé en artefact ;
+#   4. signature sans clé (cosign + OIDC GitHub) et attestation du SBOM.
+#
+# CIS-CAT Pro/Lite ne s'automatise pas en CI sans licence CIS SecureSuite :
+# le contrôle CIS Docker de Trivy couvre la section 4 (images) du benchmark.
+#
+# Appel (après le job qui pousse les images) :
+#   jobs:
+#     images:
+#       needs: docker-images
+#       permissions:
+#         contents: read
+#         packages: write      # pousser signature et attestation dans GHCR
+#         id-token: write      # signature sans clé
+#       uses: logo-solutions/ci-workflows/.github/workflows/image.yml@v1
+#       with:
+#         images: |
+#           ghcr.io/OWNER/mon-app:${{ github.sha }}
+name: image
+
+on:
+  workflow_call:
+    inputs:
+      images:
+        description: "Références d'images, une par ligne"
+        type: string
+        required: true
+      signer:
+        description: "Signer les images et attester le SBOM (cosign)"
+        type: boolean
+        default: true
+      bloquer:
+        description: "Faire échouer le job sur une vulnérabilité de la sévérité donnée"
+        type: boolean
+        default: false
+      bloquer_cis:
+        description: "Faire échouer le job si un contrôle CIS automatisé échoue"
+        type: boolean
+        default: false
+      severite:
+        type: string
+        default: "HIGH,CRITICAL"
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+env:
+  TRIVY_VERSION: "0.77.0"
+  TRIVY_DB_REPOSITORY: "mirror.gcr.io/aquasec/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2"
+  TRIVY_JAVA_DB_REPOSITORY: "mirror.gcr.io/aquasec/trivy-java-db:1,ghcr.io/aquasecurity/trivy-java-db:1"
+
+jobs:
+  scanner-signer:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Connexion à GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Installer Trivy (somme de contrôle vérifiée)
+        run: |
+          set -euo pipefail
+          base="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"
+          archive="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "$base/$archive"
+          curl -fsSLO "$base/trivy_${TRIVY_VERSION}_checksums.txt"
+          grep " $archive\$" "trivy_${TRIVY_VERSION}_checksums.txt" | sha256sum -c -
+          tar -xzf "$archive" trivy
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Installer Syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+
+      - name: Installer cosign
+        if: inputs.signer
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Cache de la base Trivy
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/trivy
+          key: trivy-db-${{ github.run_id }}
+          restore-keys: trivy-db-
+
+      - name: Scanner, contrôler CIS, SBOM, signer
+        env:
+          IMAGES: ${{ inputs.images }}
+          SIGNER: ${{ inputs.signer }}
+          BLOQUER: ${{ inputs.bloquer }}
+          BLOQUER_CIS: ${{ inputs.bloquer_cis }}
+          SEVERITE: ${{ inputs.severite }}
+        run: |
+          set -euo pipefail
+          mkdir -p sbom
+          echec=0
+          code_vuln=0; [ "$BLOQUER" = "true" ] && code_vuln=1
+          code_cis=0;  [ "$BLOQUER_CIS" = "true" ] && code_cis=1
+          {
+            echo "## Images"
+            echo
+            echo "| Image | Empreinte | Vulnérabilités | CIS | Signée |"
+            echo "|---|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          while IFS= read -r ref; do
+            ref="$(echo "$ref" | xargs)"
+            [ -z "$ref" ] && continue
+            echo "::group::$ref"
+            # On travaille sur l'empreinte : la signature porte sur un contenu, pas sur un tag.
+            empreinte="$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r .digest)"
+            depot="${ref%%@*}"
+            # Retirer le tag sans toucher au port d'un registre (registre:5000/x:tag)
+            case "${depot##*/}" in *:*) depot="${depot%:*}";; esac
+            cible="${depot}@${empreinte}"
+
+            vuln=OK
+            trivy image --severity "$SEVERITE" --ignore-unfixed --format table \
+              --exit-code 1 "$cible" || vuln=KO
+            cis=OK
+            trivy image --compliance docker-cis-1.6.0 --format table \
+              --exit-code 1 "$cible" || cis=KO
+
+            nom="$(echo "${depot#*/}" | tr '/:' '__')"
+            syft "$cible" -o spdx-json="sbom/${nom}.spdx.json" -q
+
+            signee=non
+            if [ "$SIGNER" = "true" ]; then
+              cosign sign --yes "$cible"
+              cosign attest --yes --type spdxjson --predicate "sbom/${nom}.spdx.json" "$cible"
+              signee=oui
+            fi
+            echo "| \`$ref\` | \`${empreinte:7:12}\` | $vuln | $cis | $signee |" >> "$GITHUB_STEP_SUMMARY"
+            echo "::endgroup::"
+
+            if [ "$vuln" = KO ] && [ "$code_vuln" = 1 ]; then echec=1; fi
+            if [ "$cis" = KO ] && [ "$code_cis" = 1 ]; then echec=1; fi
+          done <<< "$IMAGES"
+          exit "$echec"
+
+      - name: Conserver les SBOM
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: sbom/
+          if-no-files-found: ignore
+          retention-days: 90

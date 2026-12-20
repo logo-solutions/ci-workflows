@@ -1,0 +1,33 @@
+# Exemple de .github/workflows/ci.yml d'un projet appelant les workflows
+# communs. Remplacer OWNER/mon-app et le job docker-images par ceux du projet.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  securite:
+    uses: logo-solutions/ci-workflows/.github/workflows/securite.yml@v1
+
+  lint-ops:
+    uses: logo-solutions/ci-workflows/.github/workflows/lint-ops.yml@v1
+
+  # ... jobs propres au projet (tests, build, docker-images) ...
+
+  images:
+    if: github.event_name == 'push'
+    needs: [securite]   # en vrai : needs: docker-images
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    uses: logo-solutions/ci-workflows/.github/workflows/image.yml@v1
+    with:
+      images: |
+        ghcr.io/OWNER/mon-app:${{ github.sha }}
+      bloquer: false

@@ -1,0 +1,31 @@
+# Fait tourner les workflows réutilisables de ce dépôt sur lui-même, pour
+# qu'une modification soit vérifiée avant que les autres dépôts l'appellent.
+name: autotest
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  securite:
+    uses: ./.github/workflows/securite.yml
+
+  lint-ops:
+    uses: ./.github/workflows/lint-ops.yml
+
+  image:
+    # Image publique de référence : vérifie scan, CIS et SBOM sans rien signer.
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    uses: ./.github/workflows/image.yml
+    with:
+      images: |
+        alpine:3.20
+      signer: false

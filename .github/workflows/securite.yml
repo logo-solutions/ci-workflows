@@ -1,0 +1,134 @@
+# Workflow réutilisable : secrets (gitleaks) + vulnérabilités, secrets et
+# mauvaises configurations du dépôt (Trivy fs : dépendances, Dockerfile,
+# compose, Terraform...).
+#
+# Appel depuis un dépôt :
+#   jobs:
+#     securite:
+#       uses: logo-solutions/ci-workflows/.github/workflows/securite.yml@v1
+#
+# Par défaut, gitleaks ne lit que les commits nouveaux (ceux de la PR ou du
+# push) : un secret déjà présent dans l'historique ne bloque pas chaque PR,
+# il se traite à part (révocation puis purge). `historique: true` relit tout.
+name: securite
+
+on:
+  workflow_call:
+    inputs:
+      bloquer:
+        description: "Faire échouer le job si Trivy trouve un problème de la sévérité donnée"
+        type: boolean
+        default: true
+      severite:
+        description: "Sévérités Trivy prises en compte (séparées par des virgules)"
+        type: string
+        default: "HIGH,CRITICAL"
+      historique:
+        description: "gitleaks relit tout l'historique au lieu des seuls commits nouveaux"
+        type: boolean
+        default: false
+      ignorer:
+        description: "Chemins exclus du scan Trivy (séparés par des virgules)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  GITLEAKS_VERSION: "8.30.1"
+  TRIVY_VERSION: "0.77.0"
+  # Miroirs de la base Trivy : évite les limites de débit de ghcr.io.
+  TRIVY_DB_REPOSITORY: "mirror.gcr.io/aquasec/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2"
+  TRIVY_JAVA_DB_REPOSITORY: "mirror.gcr.io/aquasec/trivy-java-db:1,ghcr.io/aquasecurity/trivy-java-db:1"
+
+jobs:
+  gitleaks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Installer gitleaks (somme de contrôle vérifiée)
+        run: |
+          set -euo pipefail
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "$base/$archive"
+          curl -fsSLO "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          grep " $archive\$" "gitleaks_${GITLEAKS_VERSION}_checksums.txt" | sha256sum -c -
+          tar -xzf "$archive" gitleaks
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Chercher des secrets
+        env:
+          EVENEMENT: ${{ github.event_name }}
+          BASE_PR: ${{ github.event.pull_request.base.sha }}
+          TETE_PR: ${{ github.event.pull_request.head.sha }}
+          AVANT: ${{ github.event.before }}
+          APRES: ${{ github.sha }}
+          HISTORIQUE: ${{ inputs.historique }}
+        run: |
+          set -euo pipefail
+          zero=0000000000000000000000000000000000000000
+          if [ "$HISTORIQUE" = "true" ]; then
+            plage=""
+          elif [ "$EVENEMENT" = "pull_request" ] || [ "$EVENEMENT" = "pull_request_target" ]; then
+            plage="$BASE_PR..$TETE_PR"
+          elif [ -n "$AVANT" ] && [ "$AVANT" != "$zero" ] && git cat-file -e "$AVANT" 2>/dev/null; then
+            plage="$AVANT..$APRES"
+          else
+            plage="-1"
+          fi
+          echo "Plage lue : ${plage:-historique complet}"
+          gitleaks git --redact --no-banner --verbose \
+            ${plage:+--log-opts="$plage"} \
+            --report-format sarif --report-path "$RUNNER_TEMP/gitleaks.sarif" .
+
+      - name: Conserver le rapport
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rapport-gitleaks
+          path: ${{ runner.temp }}/gitleaks.sarif
+          retention-days: 14
+
+  trivy-depot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Installer Trivy (somme de contrôle vérifiée)
+        run: |
+          set -euo pipefail
+          base="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"
+          archive="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "$base/$archive"
+          curl -fsSLO "$base/trivy_${TRIVY_VERSION}_checksums.txt"
+          grep " $archive\$" "trivy_${TRIVY_VERSION}_checksums.txt" | sha256sum -c -
+          tar -xzf "$archive" trivy
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Cache de la base Trivy
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/trivy
+          key: trivy-db-${{ github.run_id }}
+          restore-keys: trivy-db-
+
+      - name: Scanner le dépôt
+        env:
+          SEVERITE: ${{ inputs.severite }}
+          BLOQUER: ${{ inputs.bloquer }}
+          IGNORER: ${{ inputs.ignorer }}
+        run: |
+          set -euo pipefail
+          code=0
+          [ "$BLOQUER" = "true" ] && code=1
+          trivy fs --scanners vuln,secret,misconfig \
+            --severity "$SEVERITE" --ignore-unfixed \
+            ${IGNORER:+--skip-dirs "$IGNORER"} \
+            --format table --exit-code "$code" .
